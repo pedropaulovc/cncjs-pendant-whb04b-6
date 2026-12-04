@@ -1,3 +1,5 @@
+import { jogWorkflowState, serialReplyState } from './cncjs-session.js';
+
 // GRBL 1.1 commands through the already-joined CNCjs session.
 // Consecutive Idle reports after the last jog's ok that prove the controller
 // finished it short of its target. Two reports can still be in flight from
@@ -52,14 +54,26 @@ export class Grbl {
   reset() { this.clearOverrides(); this.clearJog(); this._cmd('reset'); }
   stop() { this.clearOverrides(); this.clearJog(); this.session.stop(); }
   refuse(message) { this.log(message); return 'dropped'; }
-  manualReady(allowJog = 'idle-only') {
+  manualReady() {
     if (this.session.status?.phase !== 'joined' || this.session.stopPhase !== 'idle') return false;
-    if (this.session.workflowState !== 'idle') return false;
-    return this.activeState === 'Idle' || (allowJog === 'allow-jog' && this.activeState === 'Jog');
+    if (jogWorkflowState(this.session) !== 'idle') return false;
+    return this.activeState === 'Idle';
+  }
+  jogReadiness() {
+    if (this.session.status?.phase !== 'joined' || this.session.stopPhase !== 'idle') return 'not-joined';
+    const workflow = jogWorkflowState(this.session);
+    if (workflow !== 'idle' && workflow !== 'paused-ready') return workflow;
+    if (this.activeState !== 'Idle' && this.activeState !== 'Jog') return 'controller-busy';
+    return 'ready';
   }
   startPause() {
     if (this.session.workflowState === 'running') return this._cmd('gcode:pause');
-    if (this.session.workflowState === 'paused') return this._cmd('gcode:resume');
+    if (this.session.workflowState === 'paused') {
+      if (this.jogPhase === 'canceling' || this.activeState === 'Jog') {
+        return this.refuse('Start/Pause: wait for jog cancellation to finish before resuming.');
+      }
+      return this._cmd('gcode:resume');
+    }
     if (this.activeState.startsWith('Hold')) return this._cmd('cyclestart');
     if (this.manualReady()) return this._cmd('gcode:start');
     return this.refuse('Start/Pause: wait for a known idle, running, or paused state.');
@@ -322,7 +336,7 @@ export class Grbl {
   recoverJogError() {
     const error = this.session.controllerError;
     if (!['active', 'armed'].includes(this.jogPhase) || !error || error.sequence <= this.jogErrorSequence || this.jogSessionChanged()) return 'unchanged';
-    if (this.session.status?.phase !== 'joined' || this.session.workflowState !== 'idle' || this.session.stopPhase !== 'idle') return 'unchanged';
+    if (this.session.status?.phase !== 'joined' || !['idle', 'paused-drained'].includes(serialReplyState(this.session)) || this.session.stopPhase !== 'idle') return 'unchanged';
     this.jogErrorSequence = error.sequence;
     if (this.jogPhase === 'armed' && this.jogReceipt?.transmission === 'written'
       && !['written', 'rejected'].includes(this.jogReceipt.state)) return 'unchanged';
@@ -335,7 +349,7 @@ export class Grbl {
     this.refreshJog();
   }
   refreshJog(motionProgress = false) {
-    if (this.jogSessionChanged() || this.session.status?.phase !== 'joined' || this.session.stopPhase !== 'idle' || this.session.workflowState !== 'idle' || ['Alarm', 'Sleep', 'Check'].includes(this.activeState)) { this.clearJog(); return; }
+    if (this.jogSessionChanged() || this.session.status?.phase !== 'joined' || this.session.stopPhase !== 'idle' || !['idle', 'paused-drained'].includes(serialReplyState(this.session)) || ['Alarm', 'Sleep', 'Check'].includes(this.activeState)) { this.clearJog(); return; }
     if (this.recoverJogError() === 'recovering') return;
     if (this.jogPhase === 'idle' || (this.jogPhase === 'active' && this.jogCompleted()) || (this.jogPhase === 'canceling' && this.cancellationCompleted())) { this.clearJog(); return; }
     if (this.jogPhase === 'armed') { this.stopJogObservation(); return; }
@@ -394,7 +408,7 @@ export class Grbl {
     if (!['active', 'armed'].includes(this.jogPhase)) return;
     this.dropBacklog();
     this.stopJogObservation();
-    if (this.jogSessionChanged() || this.session.workflowState !== 'idle' || (cause === 'operator' && this.jogCompleted())) { this.clearJog(); return; }
+    if (this.jogSessionChanged() || !['idle', 'paused-drained'].includes(serialReplyState(this.session)) || (cause === 'operator' && this.jogCompleted())) { this.clearJog(); return; }
     // Once the last owned line was written, no owned commands remain in the
     // feeder. A later CNCjs macro must not be discarded by passive cancellation.
     if (this.jogReceipt?.transmission !== 'written') this._cmd('feeder:stop');
@@ -443,7 +457,10 @@ export class Grbl {
       if (!this.cancellationCompleted()) return this.refuse('Jog: waiting for cancellation to finish.');
       this.jogPhase = 'idle';
     }
-    if (!this.manualReady('allow-jog')) return this.refuse('Jog: controller must be idle or jogging with no running program.');
+    const readiness = this.jogReadiness();
+    if (readiness === 'paused-draining') return this.refuse('Jog: waiting for paused program commands to finish draining.');
+    if (readiness === 'feeder-busy') return this.refuse('Jog: waiting for CNCjs feeder hold or queued commands to finish.');
+    if (readiness !== 'ready') return this.refuse('Jog: controller must be idle or jogging with no running program.');
     const max = this.maxRate(axis);
     if (!max) return this.refuse(`Jog: waiting for GRBL ${axis} maximum-rate setting.`);
     const units = this.jogUnits;

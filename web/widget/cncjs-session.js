@@ -9,6 +9,33 @@ const FLUIDNC_SETTINGS = {
 const REQUIRED_SETTINGS = ['$13', '$110', '$111', '$112'];
 const STOP_POLL = 250;
 
+// Evaluate whether CNCjs's sender has yielded serial reply ownership to the
+// feeder: 'idle' | 'paused-drained' | 'paused-draining' | 'running' | 'unknown'.
+export function serialReplyState(session) {
+  const workflow = session?.workflowState;
+  if (workflow === 'idle') return 'idle';
+  if (workflow === 'running') return 'running';
+  if (workflow !== 'paused') return 'unknown';
+  const sender = session?.senderStatus;
+  if (!sender || sender.hold !== true) return 'paused-draining';
+  if (!Number.isInteger(sender.sent) || sender.sent < 0) return 'paused-draining';
+  if (!Number.isInteger(sender.received) || sender.received < sender.sent) return 'paused-draining';
+  return 'paused-drained';
+}
+
+// Evaluate whether CNCjs's workflow, sender, and feeder allow modal-safe $J=
+// jogging: 'idle' | 'paused-ready' | 'paused-draining' | 'feeder-busy' | 'running' | 'unknown'.
+export function jogWorkflowState(session) {
+  const replies = serialReplyState(session);
+  if (replies !== 'idle' && replies !== 'paused-drained') return replies;
+  const feeder = session?.feederStatus;
+  const queued = Array.isArray(feeder?.queue) ? feeder.queue.length : Number(feeder?.queue);
+  if (feeder && (feeder.hold === true || feeder.pending === true || queued > 0)) {
+    return 'feeder-busy';
+  }
+  return replies === 'paused-drained' ? 'paused-ready' : 'idle';
+}
+
 function withFluidncSettings(settings) {
   const reported = settings?.settings || {};
   const byPath = new Map(Object.entries(reported).map(([name, value]) => [name.toLowerCase(), String(value)]));
@@ -36,6 +63,8 @@ export class CncjsSession {
     this.stopPort = null;
     this.holdRequest = 'not-requested';
     this.workflowState = 'unknown';
+    this.senderStatus = null;
+    this.feederStatus = null;
     this.state = {};
     this.settingsQuery = 'none';
     this.settings = {};
@@ -97,6 +126,8 @@ export class CncjsSession {
     this.cancelStopPolling();
     if (this.stopPhase !== 'idle') this.stopPhase = 'interrupted';
     this.workflowState = 'unknown';
+    this.senderStatus = null;
+    this.feederStatus = null;
     this.state = {};
     this.settings = {};
     this.settingsQuery = 'none';
@@ -214,7 +245,8 @@ export class CncjsSession {
       if (!(this.pendingPort || this.status.port) || !['idle', 'running', 'paused'].includes(state)) return;
       const previous = this.workflowState;
       this.workflowState = state;
-      if (state !== 'idle') {
+      if (state !== 'paused' || (previous !== 'unknown' && previous !== 'paused')) this.senderStatus = null;
+      if (state === 'running' || (state === 'paused' && previous !== 'paused')) {
         if (state !== previous) this.workflowEpoch += 1;
         // CNCjs consumes program acknowledgements internally. If the program is
         // stopped, remaining replies can become visible again without writes.
@@ -223,6 +255,24 @@ export class CncjsSession {
         this.serialReplies = [];
         this.replyTracking = 'unknown';
       }
+      this.requestSettings();
+      this.notifyMotion();
+    });
+    on('sender:status', status => {
+      if (!(this.pendingPort || this.status.port) || !status || typeof status !== 'object') return;
+      this.senderStatus = status;
+      if (this.workflowState === 'paused' && serialReplyState(this) !== 'paused-drained') {
+        this.clearJogReceipts();
+        this.latestJog = null;
+        this.serialReplies = [];
+        this.replyTracking = 'unknown';
+      }
+      this.requestSettings();
+      this.notifyMotion();
+    });
+    on('feeder:status', status => {
+      if (!(this.pendingPort || this.status.port) || !status || typeof status !== 'object') return;
+      this.feederStatus = status;
       this.requestSettings();
       this.notifyMotion();
     });
@@ -322,6 +372,8 @@ export class CncjsSession {
       return;
     }
     this.workflowState = 'unknown';
+    this.senderStatus = null;
+    this.feederStatus = null;
     this.status.controller = null;
     this.pendingPort = target.port;
     this.update('joining');
@@ -333,6 +385,8 @@ export class CncjsSession {
       this.pendingPort = null;
       if (error) {
         this.workflowState = 'unknown';
+        this.senderStatus = null;
+        this.feederStatus = null;
         this.status.controller = null;
         this.update('discovering', `Cannot join port: ${String(error.message || error)}`);
         return;
@@ -348,7 +402,7 @@ export class CncjsSession {
   // pendant needs. Only read-only queries are sent, and only while idle.
   requestSettings() {
     if (this.settingsQuery !== 'none' || this.status.phase !== 'joined' || this.stopPhase !== 'idle') return;
-    if (this.workflowState !== 'idle' || this.state?.status?.activeState !== 'Idle') return;
+    if (!['idle', 'paused-ready'].includes(jogWorkflowState(this)) || this.state?.status?.activeState !== 'Idle') return;
     const settings = this.settings.settings || {};
     if (REQUIRED_SETTINGS.every(name => Object.hasOwn(settings, name))) return;
     this.settingsQuery = 'identifying';
@@ -384,7 +438,7 @@ export class CncjsSession {
   }
 
   recordWrite(data, context) {
-    if (typeof data !== 'string' || this.workflowState !== 'idle') return;
+    if (typeof data !== 'string' || !['idle', 'paused-drained'].includes(serialReplyState(this))) return;
     const commands = data.replace(/[?!~\x18\x80-\xff]/g, '');
     if (data.includes('\x18') || (commands && (!commands.endsWith('\n') || commands.includes('\r')))) {
       // Arbitrary raw/partial serial writes are not CNCjs's complete-line

@@ -377,9 +377,12 @@ Mode/axis cancellation clears the feeder only while owned jog lines remain
 unsent, preserving later CNCjs macros once all owned lines were written. Stop
 continues to cancel all queued work explicitly.
 
-Only XYZ axes are supported by stock GRBL; A/B/C and Off do not jog. Macros,
+Only XYZ axes are supported by stock GRBL; A/B/C and Off do not jog. Step and
+Continuous `$J=` jogging also work during a paused CNCjs program (such as an
+`M6` tool change) once CNCjs's sender is held and drained, its feeder is idle
+and unheld, and GRBL reports `Idle` or `Jog`. Macros,
 homing, spindle G-code, and coolant G-code require an idle controller with no
-running program. Feed/spindle realtime overrides remain usable during a program.
+running or paused program. Feed/spindle realtime overrides remain usable during a program.
 Programmed spindle speed changes are bounded by `$30`/`$31`; set a positive S
 speed before turning the spindle on. Reversing direction requires stopping the
 spindle first. Mist needs firmware compiled with M7 support. Unsupported commands
