@@ -1,4 +1,4 @@
-import { jogWorkflowState, serialReplyState } from './cncjs-session.js';
+import { jogWorkflowState, serialReplyOwner } from './cncjs-session.js';
 
 // GRBL 1.1 commands through the already-joined CNCjs session.
 // Consecutive Idle reports after the last jog's ok that prove the controller
@@ -61,15 +61,15 @@ export class Grbl {
   }
   jogReadiness() {
     if (this.session.status?.phase !== 'joined' || this.session.stopPhase !== 'idle') return 'not-joined';
+    if (this.activeState !== 'Idle' && this.activeState !== 'Jog') return 'controller-busy';
     const workflow = jogWorkflowState(this.session);
     if (workflow !== 'idle' && workflow !== 'paused-ready') return workflow;
-    if (this.activeState !== 'Idle' && this.activeState !== 'Jog') return 'controller-busy';
     return 'ready';
   }
   startPause() {
     if (this.session.workflowState === 'running') return this._cmd('gcode:pause');
     if (this.session.workflowState === 'paused') {
-      if (this.jogPhase === 'canceling' || this.activeState === 'Jog') {
+      if (this.jogPhase !== 'idle' || this.activeState === 'Jog') {
         return this.refuse('Start/Pause: wait for jog cancellation to finish before resuming.');
       }
       return this._cmd('gcode:resume');
@@ -142,7 +142,10 @@ export class Grbl {
     return this.session.overrideSequence > pending.sequence && this.session.overrides?.[kind === 'feed' ? 0 : 2] === pending.expected;
   }
   homing() {
-    if (!this.manualReady() && this.activeState !== 'Alarm') return this.refuse('Homing: stop the program and motion first.');
+    const canHome = this.manualReady()
+      || (this.session.status?.phase === 'joined' && this.session.stopPhase === 'idle'
+        && jogWorkflowState(this.session) === 'idle' && this.activeState === 'Alarm');
+    if (!canHome) return this.refuse('Homing: stop the program and motion first.');
     return this._cmd('homing');
   }
   macro(code) {
@@ -315,6 +318,12 @@ export class Grbl {
       this.watchBacklog();
       return 'buffered';
     }
+    // Wait for CNCjs's feeder:status to clear after our own ok rather than
+    // discarding merged detents against a stale pending/queue report.
+    if (jogWorkflowState(this.session) === 'feeder-queued') {
+      this.watchBacklog();
+      return 'buffered';
+    }
     this.dropBacklog();
     if (!this.jogWords(backlog.distance, backlog.feed, this.maxRate(backlog.axis), units)) {
       this.log(`Step: discarded merged ${backlog.axis} wheel input; distance/feed rounds to zero or is unrepresentable in ${units.code}.`);
@@ -336,7 +345,7 @@ export class Grbl {
   recoverJogError() {
     const error = this.session.controllerError;
     if (!['active', 'armed'].includes(this.jogPhase) || !error || error.sequence <= this.jogErrorSequence || this.jogSessionChanged()) return 'unchanged';
-    if (this.session.status?.phase !== 'joined' || !['idle', 'paused-drained'].includes(serialReplyState(this.session)) || this.session.stopPhase !== 'idle') return 'unchanged';
+    if (this.session.status?.phase !== 'joined' || serialReplyOwner(this.session) !== 'feeder' || this.session.stopPhase !== 'idle') return 'unchanged';
     this.jogErrorSequence = error.sequence;
     if (this.jogPhase === 'armed' && this.jogReceipt?.transmission === 'written'
       && !['written', 'rejected'].includes(this.jogReceipt.state)) return 'unchanged';
@@ -349,7 +358,7 @@ export class Grbl {
     this.refreshJog();
   }
   refreshJog(motionProgress = false) {
-    if (this.jogSessionChanged() || this.session.status?.phase !== 'joined' || this.session.stopPhase !== 'idle' || !['idle', 'paused-drained'].includes(serialReplyState(this.session)) || ['Alarm', 'Sleep', 'Check'].includes(this.activeState)) { this.clearJog(); return; }
+    if (this.jogSessionChanged() || this.session.status?.phase !== 'joined' || this.session.stopPhase !== 'idle' || serialReplyOwner(this.session) !== 'feeder' || ['Alarm', 'Sleep', 'Check'].includes(this.activeState)) { this.clearJog(); return; }
     if (this.recoverJogError() === 'recovering') return;
     if (this.jogPhase === 'idle' || (this.jogPhase === 'active' && this.jogCompleted()) || (this.jogPhase === 'canceling' && this.cancellationCompleted())) { this.clearJog(); return; }
     if (this.jogPhase === 'armed') { this.stopJogObservation(); return; }
@@ -408,7 +417,7 @@ export class Grbl {
     if (!['active', 'armed'].includes(this.jogPhase)) return;
     this.dropBacklog();
     this.stopJogObservation();
-    if (this.jogSessionChanged() || !['idle', 'paused-drained'].includes(serialReplyState(this.session)) || (cause === 'operator' && this.jogCompleted())) { this.clearJog(); return; }
+    if (this.jogSessionChanged() || serialReplyOwner(this.session) !== 'feeder' || (cause === 'operator' && this.jogCompleted())) { this.clearJog(); return; }
     // Once the last owned line was written, no owned commands remain in the
     // feeder. A later CNCjs macro must not be discarded by passive cancellation.
     if (this.jogReceipt?.transmission !== 'written') this._cmd('feeder:stop');
@@ -458,9 +467,12 @@ export class Grbl {
       this.jogPhase = 'idle';
     }
     const readiness = this.jogReadiness();
+    const mergeOwn = this.jogBacklog?.axis === axis
+      || (['active', 'armed'].includes(this.jogPhase) && this.jogAxis === axis && this.jogAwaitingReply());
     if (readiness === 'paused-draining') return this.refuse('Jog: waiting for paused program commands to finish draining.');
-    if (readiness === 'feeder-busy') return this.refuse('Jog: waiting for CNCjs feeder hold or queued commands to finish.');
-    if (readiness !== 'ready') return this.refuse('Jog: controller must be idle or jogging with no running program.');
+    if (readiness === 'feeder-held') return this.refuse('Jog: waiting for CNCjs feeder hold to clear.');
+    if (readiness === 'feeder-queued' && !mergeOwn) return this.refuse('Jog: waiting for CNCjs feeder queue to finish.');
+    if (!['ready', 'feeder-queued'].includes(readiness)) return this.refuse('Jog: controller must be idle or jogging with no running program.');
     const max = this.maxRate(axis);
     if (!max) return this.refuse(`Jog: waiting for GRBL ${axis} maximum-rate setting.`);
     const units = this.jogUnits;
@@ -470,10 +482,7 @@ export class Grbl {
     // At most one owned line awaits the controller's reply; later wheel input on
     // the same axis merges and goes out as soon as that reply message arrives,
     // keeping detents in order.
-    if (this.jogBacklog?.axis === axis
-      || (['active', 'armed'].includes(this.jogPhase) && this.jogAxis === axis && this.jogAwaitingReply())) {
-      return this.bufferJog(axis, distance, feed);
-    }
+    if (mergeOwn) return this.bufferJog(axis, distance, feed);
     let pending = ['active', 'armed'].includes(this.jogPhase) && !this.jogCompleted() && this.jogTarget?.axis === axis ? this.jogTarget : null;
     // Passive ownership may outlive a separate CNCjs move or coordinate change.
     // Rebase the next Step on fresh feedback once all owned lines were written;

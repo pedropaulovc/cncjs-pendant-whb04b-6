@@ -549,6 +549,12 @@ test('Continuous jogging works while paused at M6 and Start/Pause waits for jog 
   f.session.idleReports = 2;
   f.notify();
   assert.equal(f.grbl.jogPhase, 'idle');
+  // Direct grbl.startPause() also refuses while an owned jog is active or armed.
+  f.grbl.jogPhase = 'active';
+  assert.equal(f.grbl.startPause(), 'dropped');
+  f.grbl.jogPhase = 'armed';
+  assert.equal(f.grbl.startPause(), 'dropped');
+  f.grbl.jogPhase = 'idle';
   f.press(3);
   assert.deepEqual(f.commands.at(-1), ['gcode:resume', undefined]);
 });

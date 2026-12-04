@@ -1933,20 +1933,115 @@ test('feeder hold or queued feeder commands block jogging during M6 or idle unti
   f.socket.receive('feeder:status',{hold:false,holdReason:null,queue:12,pending:true});
   f.socket.receive('sender:status',{hold:true,holdReason:{data:'M6',msg:'M6'},sent:3,received:3});
   assert.equal(f.grbl.jog('X',1,250),'dropped');
-  assert.match(f.logs.at(-1),/feeder hold or queued commands/);
+  assert.match(f.logs.at(-1),/feeder queue/);
   f.socket.receive('feeder:status',{hold:true,holdReason:{data:'M0',msg:'Tool Change T2'},queue:8,pending:true});
+  assert.equal(f.grbl.jog('X',1,250),'dropped');
+  assert.match(f.logs.at(-1),/feeder hold/);
+  // Malformed feeder.queue fails closed.
+  f.socket.receive('feeder:status',{hold:false,holdReason:null,queue:'bad',pending:false});
   assert.equal(f.grbl.jog('X',1,250),'dropped');
   f.socket.receive('feeder:status',{hold:false,holdReason:null,queue:0,pending:false});
   assert.equal(f.grbl.jog('X',1,250),'sent');
   f.grbl.clearJog();
-  // Feeder hold in idle (e.g. console M6) also blocks jogging and macros.
+  // Feeder hold in idle (e.g. console M6) also blocks jogging, macros, and Alarm homing.
   f.socket.receive('workflow:state','idle');
   f.socket.receive('feeder:status',{hold:true,holdReason:{data:'M6',msg:'M6'},queue:0,pending:false});
   assert.equal(f.grbl.jog('X',1,250),'dropped');
   assert.equal(f.grbl.macro('G0 X1'),'dropped');
+  f.machine.state='Alarm'; f.broadcast();
+  assert.equal(f.grbl.homing(),'dropped');
+  f.machine.state='Idle'; f.broadcast();
   f.socket.receive('feeder:status',{hold:false,holdReason:null,queue:0,pending:false});
   assert.equal(f.grbl.jog('X',1,250),'sent');
   f.grbl.clearJog();
+});
+
+test('rapid Step detents merge and wait for feeder:status pending to clear instead of dropping',()=>{
+  for (const mode of ['idle', 'paused']) {
+    const f=gatedJogFixture('delayed');
+    if (mode === 'paused') {
+      f.socket.receive('workflow:state','running');
+      f.socket.receive('workflow:state','paused');
+      f.socket.receive('sender:status',{hold:true,holdReason:{data:'M6',msg:'M6'},sent:3,received:3});
+    }
+    f.socket.receive('feeder:status',{hold:false,holdReason:null,queue:0,pending:false});
+    assert.equal(f.grbl.jog('X',1,250),'sent',mode);
+    // Simulate CNCjs reporting pending: true while the pendant's own jog is in flight.
+    f.socket.receive('feeder:status',{hold:false,holdReason:null,queue:1,pending:true});
+    assert.equal(f.grbl.jog('X',1,250),'buffered',mode);
+    assert.equal(f.grbl.jog('X',1,250),'buffered',mode);
+    // ok arrives before feeder:status clears: backlog must be retained, not discarded.
+    acknowledgeJog(f,jogCommands(f)[0]);
+    assert.equal(jogCommands(f).length,1,mode);
+    assert.equal(f.grbl.jogBacklog.distance,2,mode);
+    // Another detent while waiting for feeder:status still merges.
+    assert.equal(f.grbl.jog('X',1,250),'buffered',mode);
+    assert.equal(f.grbl.jogBacklog.distance,3,mode);
+    // Clearing feeder:status flushes the merged jog immediately.
+    f.socket.receive('feeder:status',{hold:false,holdReason:null,queue:0,pending:false});
+    assert.equal(jogCommands(f).length,2,mode);
+    assert.equal(jogCommands(f)[1][1],'$J=G21 G91 X3.0000 F250.000',mode);
+    assert.equal(f.grbl.jogBacklog,null,mode);
+    // If feeder becomes held instead of clearing, further detents are refused.
+    f.socket.receive('feeder:status',{hold:true,holdReason:{data:'M0',msg:'Hold'},queue:1,pending:true});
+    assert.equal(f.grbl.jog('X',1,250),'dropped',mode);
+    f.grbl.clearJog();
+  }
+});
+
+test('sender:status arriving before workflow:state paused is preserved, while %wait stays draining',()=>{
+  const f=gatedJogFixture('delayed');
+  f.socket.receive('workflow:state','running');
+  // %wait hold while running must not unlock paused jogging even if received === sent.
+  f.socket.receive('sender:status',{hold:true,holdReason:{data:'%wait',msg:'%wait'},sent:2,received:2});
+  f.socket.receive('workflow:state','paused');
+  assert.equal(f.grbl.jog('X',1,250),'dropped');
+  // Resume and pause again where sender:status arrives immediately before workflow:state 'paused'.
+  f.socket.receive('workflow:state','running');
+  f.socket.receive('sender:status',{hold:true,holdReason:{data:'M6',msg:'M6'},sent:4,received:4});
+  f.socket.receive('workflow:state','paused');
+  assert.equal(f.grbl.jog('X',1,250),'sent');
+  f.grbl.clearJog();
+});
+
+test('un-draining sender:status increments workflowEpoch to invalidate armed jogs',()=>{
+  const f=gatedJogFixture('delayed');
+  f.socket.receive('workflow:state','running');
+  f.socket.receive('workflow:state','paused');
+  f.socket.receive('sender:status',{hold:true,holdReason:{data:'M6',msg:'M6'},sent:3,received:3});
+  // Tiny step enters 'armed' after 2 Idle reports because replyTracking is 'unknown'.
+  assert.equal(f.grbl.jog('X',0.0001,250),'sent');
+  acknowledgeJog(f,jogCommands(f)[0]);
+  f.tick(750); f.tick(250);
+  assert.equal(f.grbl.jogPhase,'armed');
+  const beforeEpoch=f.session.workflowEpoch;
+  f.socket.receive('sender:status',{hold:true,holdReason:{data:'M6',msg:'M6'},sent:4,received:3});
+  assert.equal(f.session.workflowEpoch,beforeEpoch+1);
+  f.socket.receive('sender:status',{hold:true,holdReason:{data:'M6',msg:'M6'},sent:4,received:4});
+  // Armed jog must be invalidated so cancelJog emits no spurious jogCancel.
+  f.grbl.cancelJog();
+  assert.equal(stopCommands(f).filter(([name])=>name==='jogCancel').length,0);
+  assert.equal(f.grbl.jogPhase,'idle');
+});
+
+test('FluidNC follow-up queries are aborted if controller stops being idle/ready before [VER:] arrives',()=>{
+  const f=fixture();
+  f.list([{port:'COM3',inuse:true}]);
+  const open=f.emitted.findLast(([event])=>event==='open');
+  f.socket.receive('serialport:open',{port:'COM3',controllerType:'Grbl'});
+  f.socket.receive('controller:settings','Grbl',{settings:{$10:'1'}});
+  f.socket.receive('controller:state','Grbl',{parserstate:{modal:{units:'G21'}},status:{activeState:'Idle',mpos:{x:'0.000',y:'0.000',z:'0.000'}}});
+  f.socket.receive('feeder:status',{hold:false,holdReason:null,queue:0,pending:false});
+  f.socket.receive('sender:status',{hold:true,holdReason:{data:'M6',msg:'T2 M6'},sent:4,received:4});
+  f.socket.receive('workflow:state','paused');
+  open[3](null);
+  assert.equal(f.session.settingsQuery,'identifying');
+  // Raw Jog report arrives before [VER:...FluidNC...]: must not emit $/... queries during Jog.
+  f.socket.receive('serialport:read','<Jog|MPos:1.000,0.000,0.000|FS:500,0>');
+  const before=f.emitted.length;
+  f.socket.receive('serialport:read','[VER:3.7 FluidNC:]');
+  assert.equal(f.emitted.length,before,'No FluidNC config query should be sent while jogging');
+  assert.equal(f.session.settingsQuery,'none','Reset so settings discovery retries when Idle returns');
 });
 
 test('paused M6 jog supports cancellation, error recovery, and discards backlog on resume',()=>{
