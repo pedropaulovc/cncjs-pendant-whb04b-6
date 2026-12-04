@@ -9,6 +9,47 @@ const FLUIDNC_SETTINGS = {
 const REQUIRED_SETTINGS = ['$13', '$110', '$111', '$112'];
 const STOP_POLL = 250;
 
+// Return the freshest GRBL active state observed on a session.
+export function liveActiveState(session) {
+  return session?.motionState || session?.activeState || session?.state?.status?.activeState || '';
+}
+
+// Evaluate whether CNCjs's sender has yielded serial reply ownership to the
+// feeder: 'idle' | 'paused-drained' | 'paused-draining' | 'running' | 'unknown'.
+export function serialReplyState(session) {
+  const workflow = session?.workflowState;
+  if (workflow === 'idle') return 'idle';
+  if (workflow === 'running') return 'running';
+  if (workflow !== 'paused') return 'unknown';
+  const sender = session?.senderStatus;
+  if (!sender || sender.hold !== true || sender.holdReason?.data === '%wait') return 'paused-draining';
+  if (!Number.isInteger(sender.sent) || sender.sent < 0) return 'paused-draining';
+  if (!Number.isInteger(sender.received) || sender.received < sender.sent) return 'paused-draining';
+  return 'paused-drained';
+}
+
+// Return which CNCjs subsystem currently owns GRBL serial replies: 'feeder' | 'sender'.
+export function serialReplyOwner(session) {
+  return ['idle', 'paused-drained'].includes(serialReplyState(session)) ? 'feeder' : 'sender';
+}
+
+// Evaluate whether CNCjs's workflow, sender, and feeder allow modal-safe $J=
+// jogging: 'idle' | 'paused-ready' | 'paused-draining' | 'feeder-held' | 'feeder-queued' | 'feeder-pending' | 'running' | 'unknown'.
+export function jogWorkflowState(session) {
+  const replies = serialReplyState(session);
+  if (replies !== 'idle' && replies !== 'paused-drained') return replies;
+  const feeder = session?.feederStatus;
+  if (feeder) {
+    if (feeder.hold === true) return 'feeder-held';
+    if (feeder.queue !== undefined && feeder.queue !== null) {
+      const queued = Array.isArray(feeder.queue) ? feeder.queue.length : feeder.queue;
+      if (!Number.isInteger(queued) || queued !== 0) return 'feeder-queued';
+    }
+    if (feeder.pending === true) return 'feeder-pending';
+  }
+  return replies === 'paused-drained' ? 'paused-ready' : 'idle';
+}
+
 function withFluidncSettings(settings) {
   const reported = settings?.settings || {};
   const byPath = new Map(Object.entries(reported).map(([name, value]) => [name.toLowerCase(), String(value)]));
@@ -36,6 +77,8 @@ export class CncjsSession {
     this.stopPort = null;
     this.holdRequest = 'not-requested';
     this.workflowState = 'unknown';
+    this.senderStatus = null;
+    this.feederStatus = null;
     this.state = {};
     this.settingsQuery = 'none';
     this.settings = {};
@@ -51,6 +94,7 @@ export class CncjsSession {
     this.motionState = '';
     this.motionEpoch = 0;
     this.workflowEpoch = 0;
+    this.externalWriteEpoch = 0;
     // Observed activity invalidates pending manual actions without interrupting
     // the independent jog receipt/ownership lifecycle.
     this.manualActivityEpoch = 0;
@@ -97,6 +141,8 @@ export class CncjsSession {
     this.cancelStopPolling();
     if (this.stopPhase !== 'idle') this.stopPhase = 'interrupted';
     this.workflowState = 'unknown';
+    this.senderStatus = null;
+    this.feederStatus = null;
     this.state = {};
     this.settings = {};
     this.settingsQuery = 'none';
@@ -214,15 +260,30 @@ export class CncjsSession {
       if (!(this.pendingPort || this.status.port) || !['idle', 'running', 'paused'].includes(state)) return;
       const previous = this.workflowState;
       this.workflowState = state;
-      if (state !== 'idle') {
+      if (state !== 'paused') this.senderStatus = null;
+      if (state === 'running' || (state === 'paused' && previous !== 'paused')) {
         if (state !== previous) this.workflowEpoch += 1;
         // CNCjs consumes program acknowledgements internally. If the program is
         // stopped, remaining replies can become visible again without writes.
-        this.clearJogReceipts();
-        this.latestJog = null;
-        this.serialReplies = [];
-        this.replyTracking = 'unknown';
+        this.resetReplyTracking();
       }
+      this.requestSettings();
+      this.notifyMotion();
+    });
+    on('sender:status', status => {
+      if (!(this.pendingPort || this.status.port) || !status || typeof status !== 'object') return;
+      const wasDrained = this.workflowState === 'paused' && serialReplyState(this) === 'paused-drained';
+      this.senderStatus = status;
+      if (this.workflowState === 'paused' && serialReplyState(this) !== 'paused-drained') {
+        if (wasDrained) this.workflowEpoch += 1;
+        this.resetReplyTracking();
+      }
+      this.requestSettings();
+      this.notifyMotion();
+    });
+    on('feeder:status', status => {
+      if (!(this.pendingPort || this.status.port) || !status || typeof status !== 'object') return;
+      this.feederStatus = status;
       this.requestSettings();
       this.notifyMotion();
     });
@@ -322,6 +383,8 @@ export class CncjsSession {
       return;
     }
     this.workflowState = 'unknown';
+    this.senderStatus = null;
+    this.feederStatus = null;
     this.status.controller = null;
     this.pendingPort = target.port;
     this.update('joining');
@@ -333,6 +396,8 @@ export class CncjsSession {
       this.pendingPort = null;
       if (error) {
         this.workflowState = 'unknown';
+        this.senderStatus = null;
+        this.feederStatus = null;
         this.status.controller = null;
         this.update('discovering', `Cannot join port: ${String(error.message || error)}`);
         return;
@@ -344,11 +409,17 @@ export class CncjsSession {
     });
   }
 
+  canQuerySettings(pending = 'idle-only') {
+    if (this.status.phase !== 'joined' || this.stopPhase !== 'idle' || liveActiveState(this) !== 'Idle') return false;
+    const workflow = jogWorkflowState(this);
+    return ['idle', 'paused-ready'].includes(workflow)
+      || (pending === 'allow-pending' && workflow === 'feeder-pending');
+  }
+
   // Identify the firmware once per join when GRBL's $$ lacks settings the
   // pendant needs. Only read-only queries are sent, and only while idle.
   requestSettings() {
-    if (this.settingsQuery !== 'none' || this.status.phase !== 'joined' || this.stopPhase !== 'idle') return;
-    if (this.workflowState !== 'idle' || this.state?.status?.activeState !== 'Idle') return;
+    if (this.settingsQuery !== 'none' || !this.canQuerySettings()) return;
     const settings = this.settings.settings || {};
     if (REQUIRED_SETTINGS.every(name => Object.hasOwn(settings, name))) return;
     this.settingsQuery = 'identifying';
@@ -358,6 +429,7 @@ export class CncjsSession {
   readFirmwareSettings(version) {
     if (this.settingsQuery !== 'identifying') return;
     if (!/\bFluidNC\b/i.test(version)) { this.settingsQuery = 'other-firmware'; return; }
+    if (!this.canQuerySettings('allow-pending')) { this.settingsQuery = 'none'; return; }
     this.settingsQuery = 'reading';
     if (this.command('gcode', Object.values(FLUIDNC_SETTINGS).join('\n')) === 'dropped') this.settingsQuery = 'none';
   }
@@ -383,8 +455,15 @@ export class CncjsSession {
     this.jogReceipts.clear();
   }
 
+  resetReplyTracking() {
+    this.clearJogReceipts();
+    this.latestJog = null;
+    this.serialReplies = [];
+    this.replyTracking = 'unknown';
+  }
+
   recordWrite(data, context) {
-    if (typeof data !== 'string' || this.workflowState !== 'idle') return;
+    if (typeof data !== 'string' || serialReplyOwner(this) !== 'feeder') return;
     const commands = data.replace(/[?!~\x18\x80-\xff]/g, '');
     if (data.includes('\x18') || (commands && (!commands.endsWith('\n') || commands.includes('\r')))) {
       // Arbitrary raw/partial serial writes are not CNCjs's complete-line
@@ -409,6 +488,7 @@ export class CncjsSession {
       const receipt = this.jogReceipts.get(context.pendantJog);
       if (this.latestJog && this.latestJog.id === context.pendantJog) this.latestJog.receipt.transmission = 'written';
       if (receipt) { receipt.state = 'written'; receipt.transmission = 'written'; }
+      else this.externalWriteEpoch += 1;
       this.serialReplies.push({ id: context.pendantJog, receipt });
     }
   }

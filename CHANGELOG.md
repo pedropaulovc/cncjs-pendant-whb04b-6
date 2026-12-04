@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## [3.3.1] - 2026-12-04
+
+### Fixed
+
+- Pendant Step and Continuous jogging now work while a CNCjs program is paused at an `M6` tool change (or other paused workflow) once the sender is held and drained (`received >= sent`), the CNCjs feeder is neither held nor queued, and GRBL reports `Idle` or `Jog`. Previously the widget required `workflow:state === 'idle'`, refusing all pendant jogs during `M6` pauses and skipping serial write/reply tracking for merged Step detents.
+- Joining an already-paused controller preserves initial `sender:status` and `feeder:status` and still queries FluidNC settings while drained and `Idle`.
+- Pressing **Start/Pause** while a paused-program jog is still canceling refuses to send `gcode:resume` until jog cancellation settles to `Idle`.
+- Macros, homing, spindle G-code, coolant G-code, Safe-Z, W-Home, and Probe-Z remain blocked while a program is paused or the CNCjs feeder is held or queued.
+
 ## [3.3.0] - 2026-11-20
 
 ### Added
