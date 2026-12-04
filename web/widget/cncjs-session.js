@@ -9,6 +9,11 @@ const FLUIDNC_SETTINGS = {
 const REQUIRED_SETTINGS = ['$13', '$110', '$111', '$112'];
 const STOP_POLL = 250;
 
+// Return the freshest GRBL active state observed on a session.
+export function liveActiveState(session) {
+  return session?.motionState || session?.activeState || session?.state?.status?.activeState || '';
+}
+
 // Evaluate whether CNCjs's sender has yielded serial reply ownership to the
 // feeder: 'idle' | 'paused-drained' | 'paused-draining' | 'running' | 'unknown'.
 export function serialReplyState(session) {
@@ -29,18 +34,18 @@ export function serialReplyOwner(session) {
 }
 
 // Evaluate whether CNCjs's workflow, sender, and feeder allow modal-safe $J=
-// jogging: 'idle' | 'paused-ready' | 'paused-draining' | 'feeder-held' | 'feeder-queued' | 'running' | 'unknown'.
+// jogging: 'idle' | 'paused-ready' | 'paused-draining' | 'feeder-held' | 'feeder-queued' | 'feeder-pending' | 'running' | 'unknown'.
 export function jogWorkflowState(session) {
   const replies = serialReplyState(session);
   if (replies !== 'idle' && replies !== 'paused-drained') return replies;
   const feeder = session?.feederStatus;
   if (feeder) {
     if (feeder.hold === true) return 'feeder-held';
-    if (feeder.pending === true) return 'feeder-queued';
     if (feeder.queue !== undefined && feeder.queue !== null) {
       const queued = Array.isArray(feeder.queue) ? feeder.queue.length : feeder.queue;
       if (!Number.isInteger(queued) || queued !== 0) return 'feeder-queued';
     }
+    if (feeder.pending === true) return 'feeder-pending';
   }
   return replies === 'paused-drained' ? 'paused-ready' : 'idle';
 }
@@ -89,6 +94,7 @@ export class CncjsSession {
     this.motionState = '';
     this.motionEpoch = 0;
     this.workflowEpoch = 0;
+    this.externalWriteEpoch = 0;
     // Observed activity invalidates pending manual actions without interrupting
     // the independent jog receipt/ownership lifecycle.
     this.manualActivityEpoch = 0;
@@ -403,14 +409,11 @@ export class CncjsSession {
     });
   }
 
-  liveActiveState() {
-    return this.motionState || this.activeState || this.state?.status?.activeState || '';
-  }
-
-  canQuerySettings() {
-    return this.status.phase === 'joined' && this.stopPhase === 'idle'
-      && ['idle', 'paused-ready'].includes(jogWorkflowState(this))
-      && this.liveActiveState() === 'Idle';
+  canQuerySettings(pending = 'idle-only') {
+    if (this.status.phase !== 'joined' || this.stopPhase !== 'idle' || liveActiveState(this) !== 'Idle') return false;
+    const workflow = jogWorkflowState(this);
+    return ['idle', 'paused-ready'].includes(workflow)
+      || (pending === 'allow-pending' && workflow === 'feeder-pending');
   }
 
   // Identify the firmware once per join when GRBL's $$ lacks settings the
@@ -426,7 +429,7 @@ export class CncjsSession {
   readFirmwareSettings(version) {
     if (this.settingsQuery !== 'identifying') return;
     if (!/\bFluidNC\b/i.test(version)) { this.settingsQuery = 'other-firmware'; return; }
-    if (!this.canQuerySettings()) { this.settingsQuery = 'none'; return; }
+    if (!this.canQuerySettings('allow-pending')) { this.settingsQuery = 'none'; return; }
     this.settingsQuery = 'reading';
     if (this.command('gcode', Object.values(FLUIDNC_SETTINGS).join('\n')) === 'dropped') this.settingsQuery = 'none';
   }
@@ -485,6 +488,7 @@ export class CncjsSession {
       const receipt = this.jogReceipts.get(context.pendantJog);
       if (this.latestJog && this.latestJog.id === context.pendantJog) this.latestJog.receipt.transmission = 'written';
       if (receipt) { receipt.state = 'written'; receipt.transmission = 'written'; }
+      else this.externalWriteEpoch += 1;
       this.serialReplies.push({ id: context.pendantJog, receipt });
     }
   }
