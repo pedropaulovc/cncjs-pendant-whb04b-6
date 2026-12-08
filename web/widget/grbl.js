@@ -287,15 +287,23 @@ export class Grbl {
   watchBacklog() {
     if (this.backlogUnsubscribe) return;
     this.backlogUnsubscribe = this.session.subscribeMotion(() => {
-      if (this.jogBacklog && !this.jogAwaitingReply()) this.sendBacklog();
+      // A foreign line written after ours ends the motion session at once;
+      // later detents must not merge into input its reply would discard.
+      if (this.jogBacklog && (!this.jogAwaitingReply() || this.foreignWriteAfterJog())) this.sendBacklog();
     });
   }
   // Only the controller's reply to the line a backlog waited behind releases
   // it. A reset, program, Stop, rejection, or intervening non-pendant write
   // ends that motion session, and merged detents must never start motion later.
   backlogReleased() {
-    const externalWrite = (this.session.externalWriteEpoch ?? 0) !== (this.jogExternalWriteEpoch ?? 0);
-    return !this.jogSessionChanged() && !externalWrite && ['acknowledged', 'uncertain'].includes(this.jogReceipt?.state);
+    return !this.jogSessionChanged() && !this.foreignWriteAfterJog() && ['acknowledged', 'uncertain'].includes(this.jogReceipt?.state);
+  }
+  // A foreign line intervenes only if CNCjs wrote it after the owned jog line.
+  // One written before can still be echoed after jog() returned (another
+  // client's command just ahead of ours); it ran first and ends nothing.
+  foreignWriteAfterJog() {
+    const written = this.jogReceipt?.externalWriteEpoch;
+    return Number.isInteger(written) && this.session.externalWriteEpoch !== written;
   }
   sendBacklog() {
     const backlog = this.jogBacklog;
@@ -474,10 +482,11 @@ export class Grbl {
       this.jogPhase = 'idle';
     }
     const readiness = this.jogReadiness();
-    const externalWrite = (this.session.externalWriteEpoch ?? 0) !== (this.jogExternalWriteEpoch ?? 0);
-    const ownAxis = ['active', 'armed'].includes(this.jogPhase) && this.jogAxis === axis && !externalWrite;
+    const ownAxis = ['active', 'armed'].includes(this.jogPhase) && this.jogAxis === axis && !this.foreignWriteAfterJog();
     const mergeOwn = this.jogBacklog?.axis === axis || (ownAxis && this.jogAwaitingReply());
-    const deferPending = readiness === 'feeder-pending' && ownAxis;
+    // Defer behind our own line only while its reply is awaited or released it;
+    // a discarded receipt takes the ordinary feeder-pending refusal.
+    const deferPending = readiness === 'feeder-pending' && ownAxis && (this.jogAwaitingReply() || this.backlogReleased());
     if (readiness === 'paused-draining') return this.refuse('Jog: waiting for paused program commands to finish draining.');
     if (readiness === 'feeder-held') return this.refuse('Jog: waiting for CNCjs feeder hold to clear.');
     if (readiness === 'feeder-queued') return this.refuse('Jog: waiting for CNCjs feeder queue to finish.');
@@ -511,7 +520,6 @@ export class Grbl {
     const generation = this.session.generation;
     const epoch = this.session.motionEpoch;
     const workflowEpoch = this.session.workflowEpoch;
-    const externalWriteEpoch = this.session.externalWriteEpoch ?? 0;
     const sequence = this.session.reportSequence;
     const positionSequence = this.session.positionReport?.sequence ?? 0;
     const errorSequence = this.session.errorSequence ?? 0;
@@ -528,7 +536,6 @@ export class Grbl {
     this.jogGeneration = generation;
     this.jogEpoch = epoch;
     this.jogWorkflowEpoch = workflowEpoch;
-    this.jogExternalWriteEpoch = externalWriteEpoch;
     this.jogErrorSequence = errorSequence;
     this.jogSequence = sequence;
     this.jogPositionSequence = positionSequence;
