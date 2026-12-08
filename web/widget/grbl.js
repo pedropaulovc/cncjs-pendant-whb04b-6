@@ -294,8 +294,14 @@ export class Grbl {
   // it. A reset, program, Stop, rejection, or intervening non-pendant write
   // ends that motion session, and merged detents must never start motion later.
   backlogReleased() {
-    const externalWrite = (this.session.externalWriteEpoch ?? 0) !== (this.jogExternalWriteEpoch ?? 0);
-    return !this.jogSessionChanged() && !externalWrite && ['acknowledged', 'uncertain'].includes(this.jogReceipt?.state);
+    return !this.jogSessionChanged() && !this.foreignWriteAfterJog() && ['acknowledged', 'uncertain'].includes(this.jogReceipt?.state);
+  }
+  // A foreign line intervenes only if CNCjs wrote it after the owned jog line.
+  // One written before can still be echoed after jog() returned (another
+  // client's command just ahead of ours); it ran first and ends nothing.
+  foreignWriteAfterJog() {
+    const written = this.jogReceipt?.externalWriteEpoch;
+    return Number.isInteger(written) && this.session.externalWriteEpoch !== written;
   }
   sendBacklog() {
     const backlog = this.jogBacklog;
@@ -474,8 +480,7 @@ export class Grbl {
       this.jogPhase = 'idle';
     }
     const readiness = this.jogReadiness();
-    const externalWrite = (this.session.externalWriteEpoch ?? 0) !== (this.jogExternalWriteEpoch ?? 0);
-    const ownAxis = ['active', 'armed'].includes(this.jogPhase) && this.jogAxis === axis && !externalWrite;
+    const ownAxis = ['active', 'armed'].includes(this.jogPhase) && this.jogAxis === axis && !this.foreignWriteAfterJog();
     const mergeOwn = this.jogBacklog?.axis === axis || (ownAxis && this.jogAwaitingReply());
     const deferPending = readiness === 'feeder-pending' && ownAxis;
     if (readiness === 'paused-draining') return this.refuse('Jog: waiting for paused program commands to finish draining.');
@@ -511,7 +516,6 @@ export class Grbl {
     const generation = this.session.generation;
     const epoch = this.session.motionEpoch;
     const workflowEpoch = this.session.workflowEpoch;
-    const externalWriteEpoch = this.session.externalWriteEpoch ?? 0;
     const sequence = this.session.reportSequence;
     const positionSequence = this.session.positionReport?.sequence ?? 0;
     const errorSequence = this.session.errorSequence ?? 0;
@@ -528,7 +532,6 @@ export class Grbl {
     this.jogGeneration = generation;
     this.jogEpoch = epoch;
     this.jogWorkflowEpoch = workflowEpoch;
-    this.jogExternalWriteEpoch = externalWriteEpoch;
     this.jogErrorSequence = errorSequence;
     this.jogSequence = sequence;
     this.jogPositionSequence = positionSequence;

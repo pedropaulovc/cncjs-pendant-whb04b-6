@@ -440,7 +440,7 @@ export class CncjsSession {
       return { state: 'dropped', reportSequence: null };
     }
     const id = `${this.jogOwner}:${this.generation}:${++this.jogId}`;
-    const receipt = { state: 'queued', transmission: 'queued', reportSequence: null };
+    const receipt = { state: 'queued', transmission: 'queued', reportSequence: null, externalWriteEpoch: null };
     this.latestJog = { id, receipt };
     this.jogReceipts.set(id, receipt);
     if (this.command('gcode', code, { pendantJog: id }) === 'dropped') {
@@ -487,7 +487,9 @@ export class CncjsSession {
       }
       const receipt = this.jogReceipts.get(context.pendantJog);
       if (this.latestJog && this.latestJog.id === context.pendantJog) this.latestJog.receipt.transmission = 'written';
-      if (receipt) { receipt.state = 'written'; receipt.transmission = 'written'; }
+      // Echoes arrive in wire order: foreign writes counted so far went out
+      // ahead of this line, however late their echo reached this client.
+      if (receipt) Object.assign(receipt, { state: 'written', transmission: 'written', externalWriteEpoch: this.externalWriteEpoch });
       else this.externalWriteEpoch += 1;
       this.serialReplies.push({ id: context.pendantJog, receipt });
     }

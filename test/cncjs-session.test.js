@@ -2019,6 +2019,22 @@ test('external feeder queue or foreign write discards jogBacklog and never fires
   }
 });
 
+test('a foreign write echoed before the jog line went out ahead of it and keeps merged Steps',()=>{
+  const f=gatedJogFixture('delayed');
+  assert.equal(f.grbl.jog('X',7,250),'sent');
+  assert.equal(f.grbl.jog('X',-1,250),'buffered');
+  // CNCjs echoes writes in wire order. Another client's line it wrote before
+  // the pendant's jog can still be echoed after jog() returns.
+  f.socket.receive('serialport:write','G21 G10 L20 P1 X5\n',{source:'feeder'});
+  f.socket.receive('serialport:read','ok');
+  assert.equal(f.grbl.jog('X',-0.5,250),'buffered','The earlier write does not end the motion session');
+  acknowledgeJog(f,jogCommands(f)[0]);
+  assert.deepEqual(jogCommands(f).map(([,code])=>code),['$J=G21 G91 X7.0000 F250.000','$J=G21 G91 X-1.5000 F250.000']);
+  assert.deepEqual(f.logs,[]);
+  assert.equal(f.grbl.jogTarget.value,5.5);
+  f.grbl.clearJog();
+});
+
 test('sender:status arriving before workflow:state paused is preserved, while %wait stays draining',()=>{
   const f=gatedJogFixture('delayed');
   f.socket.receive('workflow:state','running');

@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- Merged Step detents are no longer discarded when CNCjs echoes another client's command after the pendant sent its jog, if CNCjs wrote that command first. Only a foreign command written after the pendant's jog line ends the jog and drops the merged input. Before, a wheel reversal right after another client's MDI command or macro line (for example `+7` then `-1`) could leave the machine at the first jog's end with the rest of the input silently dropped.
+
 ## [3.3.1] - 2026-12-04
 
 ### Fixed
