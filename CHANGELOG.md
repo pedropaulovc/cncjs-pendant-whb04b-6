@@ -2,12 +2,13 @@
 
 All notable changes to this project are documented here.
 
-## [Unreleased]
+## [3.3.2] - 2026-12-08
 
 ### Fixed
 
-- Merged Step detents are no longer discarded when CNCjs echoes another client's command after the pendant sent its jog, if CNCjs wrote that command first. Only a foreign command written after the pendant's jog line ends the jog and drops the merged input. Before, a wheel reversal right after another client's MDI command or macro line (for example `+7` then `-1`) could leave the machine at the first jog's end with the rest of the input silently dropped.
-- Merged Step detents are discarded as soon as another client's line is written after the pendant's jog line, instead of when that jog's `ok` arrives. Detents in between no longer merge into input that was about to be dropped. Another client's feed hold, jog cancel, or raw/partial write now also discards merged input that was still waiting for G20/G21 units or the CNCjs feeder.
+- Wheel steps turned in Step mode are no longer lost when another client (the CNCjs console, a macro, or another browser tab) sends a command just before the pendant's jog and CNCjs reports it late. Before, a quick wheel reversal right after such a command (for example `+7` then `-1`) could stop the machine at the end of the first move and silently drop the rest of the input. Now only a command that actually reaches the controller after the pendant's jog cancels the remaining steps.
+- When another client's command does interrupt a Step jog, the remaining steps are dropped right away, so wheel turns made in the meantime are not added to a move that will never run.
+- Raw console writes, feed hold, safety door and jog cancel from another client now count as commands from another client, so they also cancel pending wheel steps, including steps still waiting for the units (G20/G21) or for the CNCjs feeder.
 
 ## [3.3.1] - 2026-12-04
 
