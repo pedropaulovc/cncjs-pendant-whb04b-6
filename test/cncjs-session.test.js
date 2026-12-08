@@ -2035,6 +2035,53 @@ test('a foreign write echoed before the jog line went out ahead of it and keeps 
   f.grbl.clearJog();
 });
 
+test('a foreign write echoed after the jog line drops merged Steps at once, even after an earlier one',()=>{
+  for (const earlier of [false, true]) {
+    const f=gatedJogFixture('delayed');
+    assert.equal(f.grbl.jog('X',7,250),'sent');
+    assert.equal(f.grbl.jog('X',-1,250),'buffered');
+    if (earlier) { f.socket.receive('serialport:write','G21 G10 L20 P1 X5\n',{source:'feeder'}); f.socket.receive('serialport:read','ok'); }
+    const [,code,context]=jogCommands(f)[0];
+    f.socket.receive('serialport:write',`${code}\n`,{...context,source:'feeder'});
+    f.socket.receive('serialport:write','G0 Y10\n',{source:'feeder'});
+    assert.equal(f.grbl.jogBacklog,null,'The intervening write ends the session before the reply arrives');
+    assert.match(f.logs.at(-1),/discarded -1\.0000 mm of merged X/);
+    f.socket.receive('serialport:read','ok');
+    f.socket.receive('serialport:read','ok');
+    assert.equal(jogCommands(f).length,1);
+    f.grbl.clearJog();
+  }
+});
+
+test('raw, feed-hold, or jog-cancel foreign writes drop merged Steps waiting after the reply',()=>{
+  for (const write of ['G0 X50\r\n','\x85','!']) {
+    const f=gatedJogFixture('delayed');
+    assert.equal(f.grbl.jog('X',7,250),'sent');
+    assert.equal(f.grbl.jog('X',-1,250),'buffered');
+    f.broadcast({modal:{}});
+    acknowledgeJog(f,jogCommands(f)[0]);
+    assert.equal(f.grbl.jogBacklog.distance,-1,'Merged input waits for known units');
+    f.socket.receive('serialport:write',write,{source:'client'});
+    assert.equal(f.grbl.jogBacklog,null,JSON.stringify(write));
+    f.broadcast({modal:{units:'G21'}});
+    assert.equal(jogCommands(f).length,1,JSON.stringify(write));
+  }
+});
+
+test('the pendant echo of a jog whose receipt was discarded is not a foreign write',()=>{
+  const f=gatedJogFixture('delayed');
+  assert.equal(f.grbl.jog('X',7,250),'sent');
+  f.socket.receive('serialport:write','G21',{source:'client'}); // Correlation lost.
+  const epoch=f.session.externalWriteEpoch;
+  const [,code,context]=jogCommands(f)[0];
+  f.socket.receive('serialport:write',`${code}\n`,{...context,source:'feeder'});
+  assert.equal(f.session.externalWriteEpoch,epoch);
+  assert.equal(f.grbl.foreignWriteAfterJog(),false);
+  f.socket.receive('serialport:write','G0 Y10\n',{source:'feeder'});
+  assert.equal(f.grbl.foreignWriteAfterJog(),true);
+  f.grbl.clearJog();
+});
+
 test('sender:status arriving before workflow:state paused is preserved, while %wait stays draining',()=>{
   const f=gatedJogFixture('delayed');
   f.socket.receive('workflow:state','running');

@@ -465,12 +465,16 @@ export class CncjsSession {
   recordWrite(data, context) {
     if (typeof data !== 'string' || serialReplyOwner(this) !== 'feeder') return;
     const commands = data.replace(/[?!~\x18\x80-\xff]/g, '');
+    // Feed hold and jog cancel end jog motion like a foreign line does. The
+    // pendant sends its own only to Stop or cancel, which drop merged input.
+    if (/[!\x85]/.test(data)) this.externalWriteEpoch += 1;
     if (data.includes('\x18') || (commands && (!commands.endsWith('\n') || commands.includes('\r')))) {
       // Arbitrary raw/partial serial writes are not CNCjs's complete-line
       // feeder protocol; do not guess which later ACK belongs to which line.
       this.clearJogReceipts();
       this.serialReplies = [];
       this.replyTracking = 'unknown';
+      this.externalWriteEpoch += 1;
       return;
     }
     for (const line of commands.split('\n').slice(0, -1)) {
@@ -486,10 +490,12 @@ export class CncjsSession {
         this.replyTracking = 'unknown';
       }
       const receipt = this.jogReceipts.get(context.pendantJog);
-      if (this.latestJog && this.latestJog.id === context.pendantJog) this.latestJog.receipt.transmission = 'written';
+      // A discarded receipt still names this pendant's latest line, not a foreign one.
+      const own = receipt || (this.latestJog && this.latestJog.id === context.pendantJog ? this.latestJog.receipt : null);
+      if (receipt) receipt.state = 'written';
       // Echoes arrive in wire order: foreign writes counted so far went out
       // ahead of this line, however late their echo reached this client.
-      if (receipt) Object.assign(receipt, { state: 'written', transmission: 'written', externalWriteEpoch: this.externalWriteEpoch });
+      if (own) Object.assign(own, { transmission: 'written', externalWriteEpoch: this.externalWriteEpoch });
       else this.externalWriteEpoch += 1;
       this.serialReplies.push({ id: context.pendantJog, receipt });
     }

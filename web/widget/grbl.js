@@ -287,7 +287,9 @@ export class Grbl {
   watchBacklog() {
     if (this.backlogUnsubscribe) return;
     this.backlogUnsubscribe = this.session.subscribeMotion(() => {
-      if (this.jogBacklog && !this.jogAwaitingReply()) this.sendBacklog();
+      // A foreign line written after ours ends the motion session at once;
+      // later detents must not merge into input its reply would discard.
+      if (this.jogBacklog && (!this.jogAwaitingReply() || this.foreignWriteAfterJog())) this.sendBacklog();
     });
   }
   // Only the controller's reply to the line a backlog waited behind releases
