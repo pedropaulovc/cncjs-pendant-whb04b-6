@@ -484,7 +484,9 @@ export class Grbl {
     const readiness = this.jogReadiness();
     const ownAxis = ['active', 'armed'].includes(this.jogPhase) && this.jogAxis === axis && !this.foreignWriteAfterJog();
     const mergeOwn = this.jogBacklog?.axis === axis || (ownAxis && this.jogAwaitingReply());
-    const deferPending = readiness === 'feeder-pending' && ownAxis;
+    // Defer behind our own line only while its reply is awaited or released it;
+    // a discarded receipt takes the ordinary feeder-pending refusal.
+    const deferPending = readiness === 'feeder-pending' && ownAxis && (this.jogAwaitingReply() || this.backlogReleased());
     if (readiness === 'paused-draining') return this.refuse('Jog: waiting for paused program commands to finish draining.');
     if (readiness === 'feeder-held') return this.refuse('Jog: waiting for CNCjs feeder hold to clear.');
     if (readiness === 'feeder-queued') return this.refuse('Jog: waiting for CNCjs feeder queue to finish.');

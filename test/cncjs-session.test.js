@@ -2053,8 +2053,8 @@ test('a foreign write echoed after the jog line drops merged Steps at once, even
   }
 });
 
-test('raw, feed-hold, or jog-cancel foreign writes drop merged Steps waiting after the reply',()=>{
-  for (const write of ['G0 X50\r\n','\x85','!']) {
+test('raw, feed-hold, safety-door, or jog-cancel foreign writes drop merged Steps waiting after the reply',()=>{
+  for (const write of ['G0 X50\r\n','\x85','\x84','!']) {
     const f=gatedJogFixture('delayed');
     assert.equal(f.grbl.jog('X',7,250),'sent');
     assert.equal(f.grbl.jog('X',-1,250),'buffered');
@@ -2077,6 +2077,10 @@ test('the pendant echo of a jog whose receipt was discarded is not a foreign wri
   f.socket.receive('serialport:write',`${code}\n`,{...context,source:'feeder'});
   assert.equal(f.session.externalWriteEpoch,epoch);
   assert.equal(f.grbl.foreignWriteAfterJog(),false);
+  // A discarded receipt cannot hold merged input; refuse like any pending feeder.
+  f.socket.receive('feeder:status',{hold:false,holdReason:null,queue:0,pending:true});
+  assert.equal(f.grbl.jog('X',1,250),'dropped');
+  assert.equal(f.logs.at(-1),'Jog: waiting for CNCjs feeder to finish.');
   f.socket.receive('serialport:write','G0 Y10\n',{source:'feeder'});
   assert.equal(f.grbl.foreignWriteAfterJog(),true);
   f.grbl.clearJog();

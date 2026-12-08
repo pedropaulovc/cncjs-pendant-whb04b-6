@@ -465,9 +465,9 @@ export class CncjsSession {
   recordWrite(data, context) {
     if (typeof data !== 'string' || serialReplyOwner(this) !== 'feeder') return;
     const commands = data.replace(/[?!~\x18\x80-\xff]/g, '');
-    // Feed hold and jog cancel end jog motion like a foreign line does. The
-    // pendant sends its own only to Stop or cancel, which drop merged input.
-    if (/[!\x85]/.test(data)) this.externalWriteEpoch += 1;
+    // Feed hold, safety door, and jog cancel end jog motion like a foreign
+    // line does. The pendant sends its own only to Stop or cancel, which drop merged input.
+    if (/[!\x84\x85]/.test(data)) this.externalWriteEpoch += 1;
     if (data.includes('\x18') || (commands && (!commands.endsWith('\n') || commands.includes('\r')))) {
       // Arbitrary raw/partial serial writes are not CNCjs's complete-line
       // feeder protocol; do not guess which later ACK belongs to which line.
